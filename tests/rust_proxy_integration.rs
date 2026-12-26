@@ -178,6 +178,11 @@ fn tool_sse_response() -> Response {
 
 /// Returns binary or concatenated RIFF speech based on the requested response format.
 async fn mock_speech(Json(body): Json<Value>) -> Response {
+    if body.get("response_format").and_then(Value::as_str) == Some("pcm_stream") {
+        // The second piece never comes, so a proxy that waits for the whole body never answers.
+        let pieces = futures_util::stream::once(async { Ok::<_, std::convert::Infallible>(Bytes::from_static(b"\x01\x00")) }).chain(futures_util::stream::pending());
+        return Response::builder().header(header::CONTENT_TYPE, "audio/pcm;rate=24000").body(Body::from_stream(pieces)).unwrap();
+    }
     let bytes = if body.get("response_format").and_then(Value::as_str) == Some("stream") {
         [riff(b"first"), riff(b"second")].concat()
     } else {
@@ -372,6 +377,15 @@ async fn tts_routes_preserve_binary_and_stream_contracts() {
     let speech = client.post(format!("{}/v1/audio/speech", harness.proxy_url)).json(&json!({"input":"Hello."})).send().await.unwrap();
     assert_eq!(speech.status(), StatusCode::OK);
     assert!(speech.bytes().await.unwrap().starts_with(b"RIFF"));
+    let pcm = client
+        .post(format!("{}/v1/audio/speech", harness.proxy_url))
+        .json(&json!({"input":"Hello.","response_format":"pcm_stream"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pcm.headers()[header::CONTENT_TYPE], "audio/pcm;rate=24000");
+    let first = tokio::time::timeout(Duration::from_secs(5), pcm.bytes_stream().next()).await.expect("the first piece arrives before the body ends");
+    assert_eq!(first.unwrap().unwrap().as_ref(), b"\x01\x00");
     let stream = client.post(format!("{}/v1/audio/speech/stream", harness.proxy_url)).json(&json!({"input":"First. Second."})).send().await.unwrap();
     assert_eq!(stream.status(), StatusCode::CREATED);
     let text = stream.text().await.unwrap();

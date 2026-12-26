@@ -18,6 +18,9 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use url::Url;
 
+/// The `response_format` that asks for raw samples sent while they are made.
+const PCM_STREAM: &str = "pcm_stream";
+
 /// In-memory multipart upload plus routing fields from an audio transcription request.
 struct TranscriptionUpload {
     bytes: Bytes,
@@ -63,6 +66,9 @@ pub async fn speak(State(state): State<AppState>, Json(body): Json<Value>) -> Re
     validate_speech_request(&body)?;
     let input = required_input(&body)?;
     let legacy = body.get("legacy").and_then(Value::as_bool).unwrap_or(false);
+    if !legacy && body.get("response_format").and_then(Value::as_str) == Some(PCM_STREAM) {
+        return speak_pcm(&state, input, &body).await;
+    }
     let (url, payload, response_content_type) = if legacy {
         let format = body.get("response_format").and_then(Value::as_str).unwrap_or("mp3");
         (append_path(&state.config.speaches_base_url, "audio/speech")?, legacy_speech_payload(input, &body), content_type_for(format))
@@ -78,6 +84,23 @@ pub async fn speak(State(state): State<AppState>, Json(body): Json<Value>) -> Re
     // or simply wrong type, and callers key their decoder off this header.
     let bytes = response.bytes().await.map_err(|error| AppError::transport("tts_error", error))?;
     Ok(binary_response(StatusCode::OK, response_content_type, bytes))
+}
+
+/// Passes speech on piece by piece while the engine is still making it. The Content-Type comes from
+/// the speech service, because an engine that cannot stream answers with a whole WAV.
+async fn speak_pcm(state: &AppState, input: &str, body: &Value) -> Result<Response, AppError> {
+    let url = append_path(&state.config.text_to_speech_base_url, "v1/audio/speech")?;
+    let payload = default_speech_payload(input, body, PCM_STREAM);
+    let response = state.client.post(url).json(&payload).send().await.map_err(|error| AppError::transport("tts_error", error))?;
+    if !response.status().is_success() {
+        return Err(tts_upstream_error(response).await);
+    }
+    let content_type = response.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or("audio/pcm").to_owned();
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from_stream(response.bytes_stream()))
+        .expect("valid streamed speech response"))
 }
 
 /// Streams sentence-labeled base64 audio chunks as SSE.
